@@ -1,3 +1,10 @@
+v1.1.12-1001 (scriptsandthings fork)
+- Bug fix: genuine Synology cards that DSM supports natively (e.g. AQC113 with subsystem 7053:100E) are left alone. They were treated as unlocked by this package, bridged, and unbound on uninstall/upgrade.
+- Bug fix: start no longer fails when Open vSwitch is not enabled in DSM. No OVS bridge or OVS files are created; the interface is started by rc.network instead.
+- Bug fix: uninstall never unbinds a natively supported card, even from state written by older versions.
+- Status reports running for natively supported cards.
+- modinfo was called with a stray "modinfo" argument.
+
 v1.1.12
 - Added support for generic AQC107/AQC107S (1D6A:87B1) cards. Thanks @collins
 

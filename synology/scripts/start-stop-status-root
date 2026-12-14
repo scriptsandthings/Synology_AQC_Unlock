@@ -14,6 +14,7 @@ AQUANTIA_VENDOR="0x1d6a"
 
 NETSCRIPTS_DIR="/etc/sysconfig/network-scripts"
 OVS_INTERFACE_CONF="/usr/syno/etc/synoovs/ovs_interface.conf"
+OVS_REG_CONF="/usr/syno/etc/synoovs/ovs_reg.conf"
 SYNOINFO="/etc/synoinfo.conf"
 
 # Self-contained modinfo access via the multi-call kmod binary
@@ -51,7 +52,7 @@ ensure_modinfo() {
 get_supported_ids() {
     modpath="$1"
     [ -f "$modpath" ] || return 0
-    "$MODINFO_LINK" modinfo "$modpath" 2>/dev/null | grep "^alias:" | \
+    "$MODINFO_LINK" "$modpath" 2>/dev/null | grep "^alias:" | \
         sed -n 's/.*pci:v0000\([0-9A-Fa-f]\{4\}\)d0000\([0-9A-Fa-f]\{4\}\).*/\1:\2/p' | \
         tr 'a-f' 'A-F'
 }
@@ -89,6 +90,33 @@ get_mtu_value() {
     get_ifcfg_value "$SYNOINFO" "${iface}_mtu"
 }
 
+# Mirrors rc.network's is_ovs_enable(): DSM only runs Open vSwitch when
+# ovs_reg.conf exists and has at least one line. When it is off there is no
+# ovsdb socket, so every ovs-vsctl write fails (and set -e aborts the start).
+is_ovs_enabled() {
+    [ -f "$OVS_REG_CONF" ] || return 1
+    [ "$(wc -l < "$OVS_REG_CONF")" -ne 0 ]
+}
+
+# True if a DSM atlantic module's alias table claims this exact device,
+# subsystem IDs included - i.e. DSM binds it at boot with no new_id injection
+# (genuine Synology-branded cards, subsystem vendor 0x7053). Such a card must
+# never be "unlocked", reconciled as ours, or unbound on uninstall.
+is_natively_supported() {
+    modalias=$(cat "${1}modalias" 2>/dev/null || true)
+    [ -n "$modalias" ] || return 1
+    for mod in $ATLANTIC_MODULES; do
+        [ -f "$mod" ] || continue
+        # The symlink is named modinfo, so kmod already runs as modinfo.
+        for alias in $("$MODINFO_LINK" -F alias "$mod" 2>/dev/null); do
+            # Unquoted on purpose: aliases are glob patterns (bc*sc*i*).
+            # shellcheck disable=SC2254
+            case "$modalias" in $alias) return 0 ;; esac
+        done
+    done
+    return 1
+}
+
 # Create a new OVS bridge for a given physical interface, reading any existing
 # DSM configuration for that interface (BOOTPROTO/IPADDR/NETMASK/IPV6INIT) so a
 # user's prior explicit choice for this slot is respected exactly, mirroring
@@ -96,6 +124,18 @@ get_mtu_value() {
 create_ovs_bridge_for() {
     iface="$1"
     bridge="ovs_${iface}"
+
+    # Without Open vSwitch, DSM configures interfaces itself from
+    # ifcfg-<iface>. Write no OVS files (they would point at a bridge that
+    # can never be created) and let rc.network bring this one interface up
+    # the same way it does at boot.
+    if ! is_ovs_enabled; then
+        log_message "${iface}: Open vSwitch is not enabled in DSM, skipping OVS bridge - starting ${iface} via rc.network"
+        /etc/rc.network start "$iface" >/dev/null 2>&1 \
+            || log_message "${iface}: rc.network start returned non-zero"
+        return 0
+    fi
+
     ethcfg="${NETSCRIPTS_DIR}/ifcfg-${iface}"
     ovscfg="${NETSCRIPTS_DIR}/ifcfg-${bridge}"
 
@@ -278,6 +318,7 @@ inject_and_bind() {
     mkdir -p "$STATE_DIR" 2>/dev/null || true
     : > "${STATE_DIR}/injections" 2>/dev/null || true
     : > "${STATE_DIR}/ovs_bridges" 2>/dev/null || true
+    : > "${STATE_DIR}/native" 2>/dev/null || true
     log_message "Starting Aquantia device scan"
     found_any=0
 
@@ -292,6 +333,19 @@ inject_and_bind() {
         vendor_hex=$(echo "${vendor#0x}" | tr 'a-f' 'A-F')
         device_hex=$(echo "${device#0x}" | tr 'a-f' 'A-F')
         target_id="${vendor_hex}:${device_hex}"
+
+        # Natively supported card: DSM's own driver binds it at boot and DSM
+        # configures its interfaces. Record it (so status reports running)
+        # but never inject, bridge, or later unbind it.
+        if is_natively_supported "$dev"; then
+            native_driver=""
+            if [ -e "${dev}driver" ]; then
+                native_driver=$(basename "$(readlink "${dev}driver")" 2>/dev/null || true)
+            fi
+            log_message "${dev} (${target_id}) is natively supported by DSM${native_driver:+, bound to ${native_driver}} - nothing to unlock"
+            echo "$(basename "$dev")|${native_driver:-unbound}|${target_id}" >> "${STATE_DIR}/native"
+            continue
+        fi
 
         # Already claimed by a driver - either a genuine Synology-branded card
         # (leave alone), or this device was already injected & bound by an
@@ -328,7 +382,11 @@ inject_and_bind() {
 
             for iface in $ifaces; do
                 bridge="ovs_${iface}"
-                if ovs-vsctl br-exists "$bridge" 2>/dev/null; then
+                if ! is_ovs_enabled; then
+                    # Already up from the earlier run; re-running rc.network
+                    # here would only bounce a working interface.
+                    log_message "${iface}: Open vSwitch is not enabled, leaving the existing interface as is"
+                elif ovs-vsctl br-exists "$bridge" 2>/dev/null; then
                     ethcfg="${NETSCRIPTS_DIR}/ifcfg-${iface}"
                     bootproto=$(get_ifcfg_value "$ethcfg" "BOOTPROTO")
                     [ -n "$bootproto" ] || bootproto="dhcp"
@@ -445,6 +503,14 @@ stop_managed_ifaces() {
 
         driver_dir="/sys/bus/pci/drivers/${module}"
 
+        # State written by older versions can list a natively supported card
+        # (they mistook it for one of ours). Unbinding it would take down a
+        # working interface this package never brought up.
+        if is_natively_supported "/sys/bus/pci/devices/${bdf}/"; then
+            log_message "${bdf} is natively supported by DSM, not unbinding it"
+            continue
+        fi
+
         # Unbind the device from the driver so it returns to its pre-injection state
         if [ -e "/sys/bus/pci/devices/${bdf}/driver" ]; then
             if echo "$bdf" > "${driver_dir}/unbind" 2>/dev/null; then
@@ -465,7 +531,7 @@ stop_managed_ifaces() {
         fi
     done < "${STATE_DIR}/injections"
 
-    rm -f "${STATE_DIR}/injections"
+    rm -f "${STATE_DIR}/injections" "${STATE_DIR}/native"
 }
 
 case "$1" in
@@ -494,7 +560,7 @@ case "$1" in
         exit 0
         ;;
     status)
-        if [ -f "${STATE_DIR}/injections" ] && [ -s "${STATE_DIR}/injections" ]; then
+        if [ -s "${STATE_DIR}/injections" ] || [ -s "${STATE_DIR}/native" ]; then
             exit 0
         else
             exit 3
