@@ -102,19 +102,41 @@ is_ovs_enabled() {
 # subsystem IDs included - i.e. DSM binds it at boot with no new_id injection
 # (genuine Synology-branded cards, subsystem vendor 0x7053). Such a card must
 # never be "unlocked", reconciled as ours, or unbound on uninstall.
+#
+# Returns 0 = native, 1 = not native, 2 = could not tell (no alias table was
+# readable). Callers that would unbind must treat 2 as native.
 is_natively_supported() {
-    modalias=$(cat "${1}modalias" 2>/dev/null || true)
-    [ -n "$modalias" ] || return 1
-    for mod in $ATLANTIC_MODULES; do
-        [ -f "$mod" ] || continue
+    nat_modalias=$(cat "${1}modalias" 2>/dev/null || true)
+    [ -n "$nat_modalias" ] || return 1
+    nat_aliases=""
+    for nat_mod in $ATLANTIC_MODULES; do
+        [ -f "$nat_mod" ] || continue
         # The symlink is named modinfo, so kmod already runs as modinfo.
-        for alias in $("$MODINFO_LINK" -F alias "$mod" 2>/dev/null); do
-            # Unquoted on purpose: aliases are glob patterns (bc*sc*i*).
-            # shellcheck disable=SC2254
-            case "$modalias" in $alias) return 0 ;; esac
-        done
+        nat_aliases="${nat_aliases} $("$MODINFO_LINK" -F alias "$nat_mod" 2>/dev/null || true)"
     done
-    return 1
+    case "$nat_aliases" in *pci:*) ;; *) return 2 ;; esac
+
+    nat_found=1
+    set -f    # aliases are glob patterns; don't let them match filenames
+    for nat_pat in $nat_aliases; do
+        # Unquoted on purpose: match the alias as a pattern (bc*sc*i*).
+        # shellcheck disable=SC2254
+        case "$nat_modalias" in $nat_pat) nat_found=0; break ;; esac
+    done
+    set +f
+    return "$nat_found"
+}
+
+# Interfaces DSM must start for a physical port: the port plus any VLAN
+# children configured on it (ifcfg-<x> with VLAN_ROW_DEVICE=<port>).
+iface_with_vlans() {
+    printf '%s' "$1"
+    for cfg in "${NETSCRIPTS_DIR}"/ifcfg-*; do
+        [ -f "$cfg" ] || continue
+        if [ "$(get_ifcfg_value "$cfg" VLAN_ROW_DEVICE)" = "$1" ]; then
+            printf ' %s' "${cfg##*/ifcfg-}"
+        fi
+    done
 }
 
 # Create a new OVS bridge for a given physical interface, reading any existing
@@ -130,8 +152,10 @@ create_ovs_bridge_for() {
     # can never be created) and let rc.network bring this one interface up
     # the same way it does at boot.
     if ! is_ovs_enabled; then
-        log_message "${iface}: Open vSwitch is not enabled in DSM, skipping OVS bridge - starting ${iface} via rc.network"
-        /etc/rc.network start "$iface" >/dev/null 2>&1 \
+        start_ifaces=$(iface_with_vlans "$iface")
+        log_message "${iface}: Open vSwitch is not enabled in DSM, skipping OVS bridge - starting ${start_ifaces} via rc.network"
+        # shellcheck disable=SC2086  # one argument per interface
+        /etc/rc.network start $start_ifaces >/dev/null 2>&1 \
             || log_message "${iface}: rc.network start returned non-zero"
         return 0
     fi
@@ -337,7 +361,12 @@ inject_and_bind() {
         # Natively supported card: DSM's own driver binds it at boot and DSM
         # configures its interfaces. Record it (so status reports running)
         # but never inject, bridge, or later unbind it.
-        if is_natively_supported "$dev"; then
+        nat_rc=0
+        is_natively_supported "$dev" || nat_rc=$?
+        if [ "$nat_rc" -eq 2 ]; then
+            log_message "Could not read the atlantic modules' alias tables - native support check skipped for ${dev}"
+        fi
+        if [ "$nat_rc" -eq 0 ]; then
             native_driver=""
             if [ -e "${dev}driver" ]; then
                 native_driver=$(basename "$(readlink "${dev}driver")" 2>/dev/null || true)
@@ -492,6 +521,7 @@ stop_managed_ifaces() {
         done < "${STATE_DIR}/ovs_bridges"
         rm -f "${STATE_DIR}/ovs_bridges"
     fi
+    rm -f "${STATE_DIR}/native"
 
     if [ ! -f "${STATE_DIR}/injections" ]; then
         log_message "No recorded injections to reverse"
@@ -506,8 +536,16 @@ stop_managed_ifaces() {
         # State written by older versions can list a natively supported card
         # (they mistook it for one of ours). Unbinding it would take down a
         # working interface this package never brought up.
-        if is_natively_supported "/sys/bus/pci/devices/${bdf}/"; then
+        nat_rc=0
+        is_natively_supported "/sys/bus/pci/devices/${bdf}/" || nat_rc=$?
+        if [ "$nat_rc" -eq 0 ]; then
             log_message "${bdf} is natively supported by DSM, not unbinding it"
+            continue
+        fi
+        if [ "$nat_rc" -eq 2 ]; then
+            # Fail safe: an injection vanishes on reboot anyway, but unbinding
+            # a native card would cut a working link right now.
+            log_message "${bdf}: could not check native support (alias tables unreadable), not unbinding it"
             continue
         fi
 
@@ -531,7 +569,7 @@ stop_managed_ifaces() {
         fi
     done < "${STATE_DIR}/injections"
 
-    rm -f "${STATE_DIR}/injections" "${STATE_DIR}/native"
+    rm -f "${STATE_DIR}/injections"
 }
 
 case "$1" in
@@ -555,6 +593,7 @@ case "$1" in
     uninstall)
         log_identity
         cp "$LOG_FILE" "/tmp/AQC_Unlock-uninstall-$(date +%Y%m%d-%H%M%S).log" 2>/dev/null || true
+        ensure_modinfo    # the native-card guard below needs it
         stop_managed_ifaces
         log_message "Uninstall teardown complete - a copy of the log up to this point was saved under /tmp/AQC_Unlock-uninstall-*.log (the system log via 'logger -t AQC_Unlock' also has every line, including this teardown, and survives after /tmp is cleared on reboot)"
         exit 0
